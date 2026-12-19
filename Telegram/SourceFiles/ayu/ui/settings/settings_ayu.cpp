@@ -670,6 +670,24 @@ void BuildSpyEssentials(SectionBuilder &builder, AyuSectionBuilder &ayu) {
 		.getter = &AyuSettings::saveDeletedMessages,
 		.setter = &AyuSettings::setSaveDeletedMessages,
 	});
+	const auto retentionOptions = std::vector<QString>{
+		tr::ayu_DeletedMessagesRetentionLifetime(tr::now),
+		tr::ayu_DeletedMessagesRetentionOneDay(tr::now),
+		tr::ayu_DeletedMessagesRetentionSevenDays(tr::now),
+		tr::ayu_DeletedMessagesRetentionOneMonth(tr::now),
+	};
+	ayu.addChooseButton({
+		.id = u"ayu/deletedMessagesRetention"_q,
+		.title = tr::ayu_DeletedMessagesRetention(),
+		.boxTitle = tr::ayu_DeletedMessagesRetention(),
+		.initialSelection = static_cast<int>(
+			AyuSettings::getInstance().deletedMessagesRetention()),
+		.options = retentionOptions,
+		.setter = [](int index) {
+			AyuSettings::getInstance().setDeletedMessagesRetention(
+				static_cast<DeletedMessagesRetention>(index));
+		},
+	});
 	ayu.addSettingToggle({
 		.id = u"ayu/saveMessagesHistory"_q,
 		.title = tr::ayu_SaveMessagesHistory(),

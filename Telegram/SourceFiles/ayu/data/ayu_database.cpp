@@ -10,13 +10,15 @@
 #include "ayu/libs/sqlite/sqlite_orm.h"
 #include "base/unixtime.h"
 
+#include <map>
 #include <mutex>
+#include <tuple>
 
 using namespace sqlite_orm;
 
 namespace {
 
-constexpr auto kLatestVersion = 1;
+constexpr auto kLatestVersion = 2;
 
 std::mutex databaseMutex;
 
@@ -27,12 +29,16 @@ auto storage = make_storage(
 		make_column("id", &SchemaVersion::id, primary_key()),
 		make_column("version", &SchemaVersion::version)
 	),
-	make_index(
+	make_unique_index(
 		"idx_deleted_message_userId_dialogId_topicId_messageId",
 		column<DeletedMessage>(&DeletedMessage::userId),
 		column<DeletedMessage>(&DeletedMessage::dialogId),
 		column<DeletedMessage>(&DeletedMessage::topicId),
 		column<DeletedMessage>(&DeletedMessage::messageId)),
+	make_index(
+		"idx_deleted_message_expiresAt",
+		column<DeletedMessage>(&DeletedMessage::expiresAt),
+		where(c(&DeletedMessage::expiresAt) > 0)),
 	make_index(
 		"idx_edited_message_userId_dialogId_messageId",
 		column<EditedMessage>(&EditedMessage::userId),
@@ -72,7 +78,8 @@ auto storage = make_storage(
 		make_column("documentSerialized", &DeletedMessage::documentSerialized),
 		make_column("thumbsSerialized", &DeletedMessage::thumbsSerialized),
 		make_column("documentAttributesSerialized", &DeletedMessage::documentAttributesSerialized),
-		make_column("mimeType", &DeletedMessage::mimeType)
+		make_column("mimeType", &DeletedMessage::mimeType),
+		make_column("expiresAt", &DeletedMessage::expiresAt, default_value(0))
 	),
 	make_table<EditedMessage>(
 		"EditedMessage",
@@ -160,9 +167,44 @@ void MigrateToV1(decltype(storage) &storage) {
 	storage.drop_table_if_exists("RegexFilter");
 }
 
+void MigrateToV2(decltype(storage) &storage) {
+	const auto all = storage.get_all<DeletedMessage>();
+	auto keep = std::map<std::tuple<ID, ID, ID, int>, ID>();
+	for (const auto &message : all) {
+		const auto key = std::make_tuple(
+			message.userId,
+			message.dialogId,
+			message.topicId,
+			message.messageId);
+		auto i = keep.find(key);
+		if (i == keep.end()) {
+			keep.emplace(key, message.fakeId);
+		} else if (i->second < message.fakeId) {
+			i->second = message.fakeId;
+		}
+	}
+	for (const auto &message : all) {
+		const auto key = std::make_tuple(
+			message.userId,
+			message.dialogId,
+			message.topicId,
+			message.messageId);
+		if (keep[key] != message.fakeId) {
+			storage.remove_all<DeletedMessage>(where(
+				column<DeletedMessage>(&DeletedMessage::fakeId)
+					== message.fakeId));
+		}
+	}
+	// Drop so sync_schema recreates it as UNIQUE; CREATE UNIQUE INDEX IF NOT
+	// EXISTS leaves an existing same-named non-unique index unchanged.
+	storage.drop_index_if_exists(
+		"idx_deleted_message_userId_dialogId_topicId_messageId");
+}
+
 void RunMigrations(decltype(storage) &storage) {
 	const auto migrations = std::map<int, Fn<void(decltype(storage) &)>>{
 		{ 1, MigrateToV1 },
+		{ 2, MigrateToV2 },
 	};
 
 	auto currentVersion = 0;
@@ -367,7 +409,27 @@ void addDeletedMessage(const DeletedMessage &message) {
 	std::lock_guard lock(databaseMutex);
 	try {
 		storage.begin_transaction();
-		storage.insert(message);
+		const auto existing = storage.get_all<DeletedMessage>(
+			where(
+				column<DeletedMessage>(&DeletedMessage::userId) == message.userId
+				and column<DeletedMessage>(&DeletedMessage::dialogId) == message.dialogId
+				and column<DeletedMessage>(&DeletedMessage::topicId) == message.topicId
+				and column<DeletedMessage>(&DeletedMessage::messageId) == message.messageId
+			),
+			limit(1)
+		);
+		if (existing.empty()) {
+			storage.insert(message);
+		} else {
+			auto updated = message;
+			updated.fakeId = existing.front().fakeId;
+			// WHY: keep the original capture's clock and expiry, so a later
+			// applyDeletedMessagesRetention (which recomputes expiresAt from
+			// entityCreateDate) cannot revive a re-deleted expired message.
+			updated.entityCreateDate = existing.front().entityCreateDate;
+			updated.expiresAt = existing.front().expiresAt;
+			storage.update(updated);
+		}
 		storage.commit();
 	} catch (const std::exception &ex) {
 		try {
@@ -388,6 +450,7 @@ std::vector<DeletedMessage> getDeletedMessages(
 		const std::string &searchQuery) {
 	std::lock_guard lock(databaseMutex);
 	try {
+		const auto now = base::unixtime::now();
 		if (searchQuery.empty()) {
 			return storage.get_all<DeletedMessage>(
 				where(
@@ -396,6 +459,8 @@ std::vector<DeletedMessage> getDeletedMessages(
 					and (column<DeletedMessage>(&DeletedMessage::topicId) == topicId or topicId == 0)
 					and (column<DeletedMessage>(&DeletedMessage::messageId) > minId or minId == 0)
 					and (column<DeletedMessage>(&DeletedMessage::messageId) < maxId or maxId == 0)
+					and (column<DeletedMessage>(&DeletedMessage::expiresAt) == 0
+						or column<DeletedMessage>(&DeletedMessage::expiresAt) > now)
 				),
 				order_by(column<DeletedMessage>(&DeletedMessage::messageId)).desc(),
 				limit(totalLimit)
@@ -418,6 +483,8 @@ std::vector<DeletedMessage> getDeletedMessages(
 				and (column<DeletedMessage>(&DeletedMessage::topicId) == topicId or topicId == 0)
 				and (column<DeletedMessage>(&DeletedMessage::messageId) > minId or minId == 0)
 				and (column<DeletedMessage>(&DeletedMessage::messageId) < maxId or maxId == 0)
+				and (column<DeletedMessage>(&DeletedMessage::expiresAt) == 0
+					or column<DeletedMessage>(&DeletedMessage::expiresAt) > now)
 				and like(column<DeletedMessage>(&DeletedMessage::text), pattern, "\\")
 			),
 			order_by(column<DeletedMessage>(&DeletedMessage::messageId)).desc(),
@@ -432,12 +499,15 @@ std::vector<DeletedMessage> getDeletedMessages(
 bool hasDeletedMessages(ID userId, ID dialogId, ID topicId) {
 	std::lock_guard lock(databaseMutex);
 	try {
+		const auto now = base::unixtime::now();
 		return !storage.select(
 			columns(column<DeletedMessage>(&DeletedMessage::dialogId)),
 			where(
 				column<DeletedMessage>(&DeletedMessage::userId) == userId
 				and column<DeletedMessage>(&DeletedMessage::dialogId) == dialogId
 				and (column<DeletedMessage>(&DeletedMessage::topicId) == topicId or topicId == 0)
+				and (column<DeletedMessage>(&DeletedMessage::expiresAt) == 0
+					or column<DeletedMessage>(&DeletedMessage::expiresAt) > now)
 			),
 			limit(1)
 		).empty();
@@ -474,6 +544,58 @@ void clearDeletedMessages(ID userId, ID dialogId, ID topicId) {
 		);
 	} catch (const std::exception &ex) {
 		LOG(("Failed to clear deleted messages: %1").arg(ex.what()));
+	}
+}
+
+void applyDeletedMessagesRetention(int seconds) {
+	std::lock_guard lock(databaseMutex);
+	try {
+		storage.begin_transaction();
+		if (seconds > 0) {
+			storage.update_all(
+				set(assign(
+					column<DeletedMessage>(&DeletedMessage::expiresAt),
+					add(
+						column<DeletedMessage>(&DeletedMessage::entityCreateDate),
+						seconds))),
+				where(
+					column<DeletedMessage>(&DeletedMessage::expiresAt)
+					!= add(
+						column<DeletedMessage>(&DeletedMessage::entityCreateDate),
+						seconds)));
+		} else {
+			storage.update_all(
+				set(assign(column<DeletedMessage>(&DeletedMessage::expiresAt), 0)),
+				where(column<DeletedMessage>(&DeletedMessage::expiresAt) != 0));
+		}
+		storage.commit();
+	} catch (const std::exception &ex) {
+		try {
+			storage.rollback();
+		} catch (...) {
+		}
+		LOG(("Failed to apply deleted messages retention: %1").arg(ex.what()));
+	}
+}
+
+void removeExpiredDeletedMessages() {
+	std::lock_guard lock(databaseMutex);
+	try {
+		const auto now = base::unixtime::now();
+		storage.begin_transaction();
+		storage.remove_all<DeletedMessage>(
+			where(
+				column<DeletedMessage>(&DeletedMessage::expiresAt) > 0
+				and column<DeletedMessage>(&DeletedMessage::expiresAt) <= now
+			)
+		);
+		storage.commit();
+	} catch (const std::exception &ex) {
+		try {
+			storage.rollback();
+		} catch (...) {
+		}
+		LOG(("Failed to remove expired deleted messages: %1").arg(ex.what()));
 	}
 }
 

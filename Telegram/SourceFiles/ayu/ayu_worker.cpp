@@ -6,8 +6,8 @@
 // Copyright @Radolyn, 2026
 #include "ayu/ayu_worker.h"
 
-#include "ayu/data/entities.h"
 #include "ayu/ayu_settings.h"
+#include "ayu/data/ayu_database.h"
 #include "base/timer.h"
 #include "base/unixtime.h"
 #include "core/application.h"
@@ -21,6 +21,10 @@ namespace AyuWorker {
 namespace {
 
 constexpr auto kInterval = crl::time(3000);
+constexpr auto kRetentionSweepInterval = 60 * 60;
+
+auto lastRetentionSweep = TimeId(0);
+auto retentionApplied = false;
 
 std::unordered_map<ID, bool> state;
 
@@ -53,7 +57,22 @@ void RunOnce() {
 		LateInit();
 	}
 
+	if (!retentionApplied) {
+		retentionApplied = true;
+		AyuDatabase::applyDeletedMessagesRetention(
+			DeletedMessagesRetentionSeconds(
+				AyuSettings::getInstance().deletedMessagesRetention()));
+		AyuDatabase::removeExpiredDeletedMessages();
+		lastRetentionSweep = base::unixtime::now();
+	}
+
 	const auto t = base::unixtime::now();
+
+	if (t < lastRetentionSweep
+		|| t - lastRetentionSweep >= kRetentionSweepInterval) {
+		lastRetentionSweep = t;
+		AyuDatabase::removeExpiredDeletedMessages();
+	}
 
 	for (const auto &[index, account] : Core::App().domain().accounts()) {
 		if (account) {
@@ -90,6 +109,7 @@ void markAsOnline(not_null<Main::Session*> session) {
 }
 
 void initialize() {
+	lastRetentionSweep = base::unixtime::now();
 	WorkerTimer().callEach(kInterval);
 }
 

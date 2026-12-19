@@ -6,6 +6,7 @@
 // Copyright @Radolyn, 2026
 #include "ayu/data/messages_storage.h"
 
+#include "ayu/ayu_settings.h"
 #include "ayu/data/ayu_database.h"
 #include "ayu/utils/ayu_mapper.h"
 #include "ayu/utils/telegram_helpers.h"
@@ -139,6 +140,12 @@ void addDeletedMessage(not_null<HistoryItem*> item) {
 
 	if (message.text.empty()) {
 		return;
+	}
+
+	const auto retention = AyuSettings::getInstance()
+		.deletedMessagesRetention();
+	if (const auto seconds = DeletedMessagesRetentionSeconds(retention)) {
+		message.expiresAt = message.entityCreateDate + seconds;
 	}
 
 	AyuDatabase::addDeletedMessage(message);

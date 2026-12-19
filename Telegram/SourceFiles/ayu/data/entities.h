@@ -54,6 +54,8 @@ public:
 };
 
 class DeletedMessage : public AyuMessageBase {
+public:
+	int expiresAt = 0;
 };
 
 class EditedMessage : public AyuMessageBase {

@@ -47,6 +47,7 @@ void InitUiSettings() {
 
 void InitDatabase() {
 	AyuDatabase::initialize();
+	AyuDatabase::removeExpiredDeletedMessages();
 }
 
 void InitWorker() {

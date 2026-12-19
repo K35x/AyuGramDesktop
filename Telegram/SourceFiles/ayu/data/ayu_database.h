@@ -44,6 +44,8 @@ void addDeletedMessage(const DeletedMessage &message);
 [[nodiscard]] bool hasDeletedMessages(ID userId, ID dialogId, ID topicId);
 void removeDeletedMessage(ID userId, ID dialogId, ID messageId);
 void clearDeletedMessages(ID userId, ID dialogId, ID topicId);
+void applyDeletedMessagesRetention(int seconds);
+void removeExpiredDeletedMessages();
 
 [[nodiscard]] std::vector<RegexFilter> getAllRegexFilters();
 [[nodiscard]] RegexFilter getById(std::vector<char> id);

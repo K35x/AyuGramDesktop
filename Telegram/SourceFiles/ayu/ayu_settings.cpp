@@ -6,6 +6,7 @@
 // Copyright @Radolyn, 2026
 #include "ayu/ayu_settings.h"
 
+#include "ayu/data/ayu_database.h"
 #include "ayu/features/filters/filters_cache_controller.h"
 #include "ayu/features/streamer_mode/streamer_mode.h"
 #include "ayu/features/translator/ayu_translator.h"
@@ -72,6 +73,21 @@ template <typename Type>
 rpl::lifetime lifetime; // idk reactivity dies when placed in `GhostModeAccountSettings` as field
 
 } // namespace
+
+int DeletedMessagesRetentionSeconds(DeletedMessagesRetention value) {
+	constexpr auto kDay = 24 * 60 * 60;
+	switch (value) {
+	case DeletedMessagesRetention::Lifetime:
+		return 0;
+	case DeletedMessagesRetention::OneDay:
+		return kDay;
+	case DeletedMessagesRetention::SevenDays:
+		return 7 * kDay;
+	case DeletedMessagesRetention::OneMonth:
+		return 30 * kDay;
+	}
+	Unexpected("Value in DeletedMessagesRetentionSeconds");
+}
 
 GhostModeAccountSettings::GhostModeAccountSettings() {
 	rpl::combine(
@@ -554,6 +570,7 @@ void AyuSettings::validate() {
 	validateEnum(_showMessageDetailsInContextMenu, defaults._showMessageDetailsInContextMenu);
 	validateEnum(_showRepeatMessageInContextMenu, defaults._showRepeatMessageInContextMenu);
 	validateEnum(_showAddFilterInContextMenu, defaults._showAddFilterInContextMenu);
+	validateEnum(_deletedMessagesRetention, defaults._deletedMessagesRetention, 3);
 
 	validateEnum(_translationProvider, defaults._translationProvider, 4);
 	if ((_translationProvider.current() == TranslationProvider::Native)
@@ -582,6 +599,15 @@ void AyuSettings::validate() {
 void AyuSettings::setSaveDeletedMessages(bool val) {
 	if (_saveDeletedMessages.current() == val) return;
 	_saveDeletedMessages = val;
+	save();
+}
+
+void AyuSettings::setDeletedMessagesRetention(DeletedMessagesRetention val) {
+	if (_deletedMessagesRetention.current() == val) return;
+	_deletedMessagesRetention = val;
+	AyuDatabase::applyDeletedMessagesRetention(
+		DeletedMessagesRetentionSeconds(val));
+	AyuDatabase::removeExpiredDeletedMessages();
 	save();
 }
 
@@ -1156,6 +1182,7 @@ void to_json(nlohmann::json &j, const AyuSettings &s) {
 		{"ghostModeSettings", ghostAccounts},
 		{"useGlobalGhostMode", s._useGlobalGhostMode.current()},
 		{"saveDeletedMessages", s._saveDeletedMessages.current()},
+		{"deletedMessagesRetention", s._deletedMessagesRetention.current()},
 		{"saveMessagesHistory", s._saveMessagesHistory.current()},
 		{"saveForBots", s._saveForBots.current()},
 		{"shadowBanIds", s._shadowBanIds},
@@ -1272,6 +1299,7 @@ void from_json(const nlohmann::json &j, AyuSettings &s) {
 
 	s._useGlobalGhostMode = ValueOr(j, "useGlobalGhostMode", defaults._useGlobalGhostMode.current());
 	s._saveDeletedMessages = ValueOr(j, "saveDeletedMessages", defaults._saveDeletedMessages.current());
+	s._deletedMessagesRetention = ValueOr(j, "deletedMessagesRetention", defaults._deletedMessagesRetention.current());
 	s._saveMessagesHistory = ValueOr(j, "saveMessagesHistory", defaults._saveMessagesHistory.current());
 	s._saveForBots = ValueOr(j, "saveForBots", defaults._saveForBots.current());
 	s._shadowBanIds = ValueOr(j, "shadowBanIds", defaults._shadowBanIds);
